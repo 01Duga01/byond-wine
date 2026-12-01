@@ -13,15 +13,71 @@
 
 static FILE *logf;
 
-static BOOL CALLBACK fix_child(HWND h, LPARAM l)
+/* Скрытая панель браузера (например, экран лобби после входа в раунд) не
+ * уничтожается, и Wine 11.23 время от времени выводит её кадры поверх карты.
+ * Пока панель скрыта, держим её далеко за пределами родителя, а старое место
+ * помним в свойствах окна. Как только BYOND её покажет, возвращаем обратно. */
+#define AWAY (-30000)
+#define PROP_X "byondfix_x"
+#define PROP_Y "byondfix_y"
+
+static POINT client_pos(HWND h)
+{
+    RECT r;
+    POINT p;
+    GetWindowRect(h, &r);
+    p.x = r.left;
+    p.y = r.top;
+    ScreenToClient(GetParent(h), &p);
+    return p;
+}
+
+static void park(HWND h)
+{
+    BOOL visible = (GetWindowLongA(h, GWL_STYLE) & WS_VISIBLE) != 0;
+    POINT p = client_pos(h);
+    BOOL away = p.x == AWAY && p.y == AWAY;
+
+    if (!visible && !away) {
+        /* смещение храним +1, чтобы отличать (0,0) от отсутствия свойства */
+        SetPropA(h, PROP_X, (HANDLE)(LONG_PTR)(p.x + 1));
+        SetPropA(h, PROP_Y, (HANDLE)(LONG_PTR)(p.y + 1));
+        SetWindowPos(h, NULL, AWAY, AWAY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    } else if (visible && GetPropA(h, PROP_X)) {
+        if (away)
+            SetWindowPos(h, NULL, (int)(LONG_PTR)GetPropA(h, PROP_X) - 1,
+                         (int)(LONG_PTR)GetPropA(h, PROP_Y) - 1, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        RemovePropA(h, PROP_X);
+        RemovePropA(h, PROP_Y);
+    }
+}
+
+static BOOL is_browser_pane(HWND h)
 {
     char cls[32];
-    LONG ex = GetWindowLongA(h, GWL_EXSTYLE);
-    if (!(ex & WS_EX_TRANSPARENT)) return TRUE;
-    if (!GetClassNameA(h, cls, sizeof(cls)) || strcmp(cls, "#32770")) return TRUE;
-    if (!FindWindowExA(h, NULL, "Chrome_WidgetWin_0", NULL)) return TRUE;
-    SetWindowLongA(h, GWL_EXSTYLE, ex & ~WS_EX_TRANSPARENT);
+    if (!(GetWindowLongA(h, GWL_STYLE) & WS_CHILD)) return FALSE;
+    if (!GetClassNameA(h, cls, sizeof(cls)) || strcmp(cls, "#32770")) return FALSE;
+    return FindWindowExA(h, NULL, "Chrome_WidgetWin_0", NULL) != NULL;
+}
+
+static BOOL CALLBACK fix_child(HWND h, LPARAM l)
+{
+    LONG ex;
+    if (!is_browser_pane(h)) return TRUE;
+    ex = GetWindowLongA(h, GWL_EXSTYLE);
+    if (ex & WS_EX_TRANSPARENT)
+        SetWindowLongA(h, GWL_EXSTYLE, ex & ~WS_EX_TRANSPARENT);
+    park(h);
     return TRUE;
+}
+
+/* Показ панели ловим событием, чтобы вернуть её сразу, а не через полсекунды */
+static void CALLBACK on_show(HWINEVENTHOOK hook, DWORD ev, HWND h, LONG obj, LONG child,
+                             DWORD thread, DWORD time)
+{
+    if (obj != OBJID_WINDOW || !h || !is_browser_pane(h)) return;
+    park(h);
 }
 
 static BOOL CALLBACK fix_top(HWND h, LPARAM l)
@@ -122,11 +178,22 @@ int WINAPI WinMain(HINSTANCE a, HINSTANCE b, LPSTR c, int d)
         if (m.dmPelsWidth * m.dmPelsHeight > want_w * want_h) { want_w = m.dmPelsWidth; want_h = m.dmPelsHeight; }
     resets_since = GetTickCount();
 
+    SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, NULL, on_show, 0, 0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
     while (idle < 60) {
+        DWORD until = GetTickCount() + 500;
+        MSG msg;
         EnumWindows(fix_top, 0);
         if (want_w) watch_mode();
         idle = byond_running() ? 0 : idle + 1;
-        Sleep(500);
+        /* полсекунды до следующего обхода, но события показа обрабатываем сразу */
+        for (;;) {
+            DWORD now = GetTickCount();
+            if ((LONG)(until - now) <= 0) break;
+            MsgWaitForMultipleObjects(0, NULL, FALSE, until - now, QS_ALLINPUT);
+            while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        }
     }
     return 0;
 }
